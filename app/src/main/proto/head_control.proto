@@ -2,35 +2,65 @@ syntax = "proto3";
 
 package robothead;
 
-// ============================================================
-// 机器人头部控制协议（简化版，由嵌入式提供）
-// 说明：电机运动细节已由嵌入式封装，APP只需下发情绪和运动模式
-// 本文件仅作协议参考，代码中使用手写Kotlin类实现同等编解码
-// ============================================================
+// ========== 枚举 ==========
 
-// 情绪状态枚举
+// 情绪状态（6 种，板端动作库按此索引查表）
 enum EmotionType {
-  EMOTION_NONE = 0;       // 无情绪/平静
-  EMOTION_CONFUSION = 1;  // 疑惑 → 触发摇头
-  EMOTION_HAPPY=2;        //开心 → 触发点头
+  EMOTION_NONE      = 0;
+  EMOTION_HAPPY     = 1;  // 开心 → 点头
+  EMOTION_CONFUSION = 2;  // 疑惑 → 摇头
+  EMOTION_SAD       = 3;  // 难过 → 低头
+  EMOTION_ANGRY     = 4;  // 生气 → 快摇
+  EMOTION_SURPRISED = 5;  // 惊讶 → 抬头
+  EMOTION_SHY       = 6;  // 害羞 → 低头偏头
 }
 
-// 头部运动模式
-enum HeadMoveMode {
-  MOVE_NONE = 0;   // 停止所有头部动作
-  MOVE_SHAKE = 1;  // 摇头（疑惑时触发）
-  MOVE_NOD = 2;
+// 身体动作类型（板端 beyondmimic 动作库按此索引查表）
+enum BodyMotionType {
+  BODY_WAVE  = 0;  // 挥手 → 17.5s 后自动回行走
+  BODY_DANCE = 1;  // 跳舞 → 21s 后自动回行走
+  BODY_PUNCH = 2;  // 出拳 → 13s 后自动回行走
+  BODY_WALK  = 3;  // 立即回到行走状态
 }
 
-// APP 下发给设备：头部控制总指令
+// ========== 消息定义 ==========
+
+// 人脸偏移数据（高频，约 15fps）
+message FaceOffset {
+  float ox = 1;          // 水平偏移 [-1,1]，0=居中，正=人脸在右
+  float oy = 2;          // 垂直偏移 [-1,1]，0=居中，正=人脸在下
+  float confidence = 3;  // 置信度 [0,1]，>0.5 板端才跟踪
+}
+
+// 头部控制指令（低频，按键/大模型触发）
 message HeadControlCmd {
-  EmotionType emotion = 1;     // 情绪标识
-  HeadMoveMode move_mode = 2;  // 头部运动模式
+  EmotionType emotion = 1;
 }
 
-// 设备上报给APP：传感器交互事件
+// 身体动作指令（低频，语音/按钮触发）
+message BodyMotionCmd {
+  BodyMotionType motion = 1;
+}
+
+// 心跳指令（保活 + 板端失效保护触发，约300ms一次，不承载业务数据）
+message HeartbeatCmd {
+  uint32 seq = 1;          // 心跳序号，自增，便于板端统计与调试丢包
+}
+
+// 设备上报事件（板端 → 手机）
 message DeviceFeedbackEvent {
-  int32 event_code = 1;     // 事件码 1=拍打头部 2=触摸脸部 3=机身晃动
-  float sensor_value = 2;   // 传感器采集数值
-  bool device_online = 3;   // 设备是否正常运行
+  int32 event_code = 1;
+  float sensor_value = 2;
+  bool device_online = 3;
+}
+
+// ========== 统一封装 ==========
+
+message PhoneMessage {
+  oneof payload {
+    FaceOffset face         = 1;  // 人脸追踪数据（约15fps）
+    HeadControlCmd command  = 2;  // 情绪/表情指令
+    BodyMotionCmd body      = 3;  // 身体动作指令
+    HeartbeatCmd heartbeat  = 4;  // 心跳保活（约300ms，触发板端失效保护）
+  }
 }

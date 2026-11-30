@@ -51,10 +51,7 @@
     "eyeWhite": 4294967295,
     "pupil": 4279841326,
     "iris": 4279638334,
-    "lowBatteryColor": 4294914816,
-    "chargingColor": 4283215696,
     "alertColor": 4293264181,
-    "updatingColor": 4280391411,
     "happyHeartColor": 4294918273,
     "confusedQuestionColor": 4294951175,
     "shyBlushColor": 4294937365,
@@ -75,6 +72,11 @@
     "linkRecoveryCheckCount": 3,
     "allLinkLostAlertMs": 5000,
     "connectTimeoutMs": 3000
+  },
+  "headControl": {
+    "heartbeatIntervalMs": 300,
+    "disconnectTimeoutMs": 2000,
+    "boardFailSafeEnabled": true
   },
   "render": {
     "eyeWidthRatio": 0.28,

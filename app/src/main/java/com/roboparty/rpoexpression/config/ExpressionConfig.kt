@@ -24,6 +24,8 @@ data class ExpressionConfig(
     val colors: ColorConfig = ColorConfig(),
     // ========== 通信参数 ==========
     val communication: CommunicationConfig = CommunicationConfig(),
+    // ========== 头部控制（robothead协议）通信参数 ==========
+    val headControl: HeadControlConfig = HeadControlConfig(),
     // ========== 渲染参数 ==========
     val render: RenderConfig = RenderConfig(),
     // ========== 系统状态阈值 ==========
@@ -61,7 +63,7 @@ data class FaceDetectionConfig(
     // correction 正值 = 最终目标向对应正方向移动
     // 公式：corrected = raw + correction（加法统一）
     // 摄像头在屏幕顶部偏右，正视机器人眼睛时人脸在画面偏左偏下
-    val cameraOffsetCorrectionX: Float = -0.40f,  // 摄像头偏右，需将目标向左（负方向）校正
+    val cameraOffsetCorrectionX: Float = -0.30f,  // 摄像头偏右，需将目标向左（负方向）校正
     val cameraOffsetCorrectionY: Float = 0.05f,   // 摄像头偏高，需将目标向下（正方向）校正
     // 瞳孔跟随系数（统一所有风格的跟随幅度）
     // 传统风格历史值为0.8，形状风格历史值为1.0，现统一为0.8
@@ -73,17 +75,23 @@ data class FaceDetectionConfig(
     // Y轴：双眼权重0.55，人脸框权重0.45（Y轴 landmark 噪声更大，人脸框权重更高）
     val gazeEyeWeightY: Float = 0.55f,
     // ========== 电机控制参数 ==========
+    // 电机增益：归一化坐标 [-1,1] 乘以该系数后再发送给电机
+    // 减小该值可降低电机移动幅度（0.5 = 最大只转一半行程）
+    val motorGainX: Float = 0.5f,
+    val motorGainY: Float = 0.5f,
     // 死区：小于该阈值的位置变化不发送电机指令（抑制 landmark 噪声）
-    val motorDeadZoneX: Float = 0.03f,
+    val motorDeadZoneX: Float = 0.04f,
     val motorDeadZoneY: Float = 0.05f,
     // 最大步长：单次发送的位置变化不超过该值（防止跳变）
     val motorMaxStep: Float = 0.06f,
-    // 电机发送间隔(ms)，66ms≈15Hz，平衡响应速度和稳定性
-    val motorSendIntervalMs: Long = 66L,
+    // 电机发送间隔(ms)，33ms≈30Hz，平衡响应速度和稳定性
+    val motorSendIntervalMs: Long = 33L,
     // 电机 One Euro Filter 参数（独立于屏幕瞳孔的5帧均值）
     val motorOneEuroMinCutoff: Float = 1.0f,
-    val motorOneEuroBeta: Float = 0.01f,
-    val motorOneEuroDCutoff: Float = 1.0f
+    val motorOneEuroBeta: Float = 0.05f,
+    val motorOneEuroDCutoff: Float = 1.0f,
+    // 大跳变丢弃阈值（增益后坐标系）：单帧帧间变化 > 此值视为 outlier，丢弃本帧保持上一帧
+    val motorOutlierThreshold: Float = 0.3f
 )
 
 /**
@@ -132,10 +140,7 @@ data class ColorConfig(
     val pupil: Long = 0xFF1A1A2E,
     val iris: Long = 0xFF16213E,
     // 系统状态
-    val lowBatteryColor: Long = 0xFFFFB300,
-    val chargingColor: Long = 0xFF4CAF50,
     val alertColor: Long = 0xFFE53935,
-    val updatingColor: Long = 0xFF2196F3,
     // 情绪装饰
     val happyHeartColor: Long = 0xFFFF4081,
     val confusedQuestionColor: Long = 0xFFFFC107,
@@ -149,7 +154,7 @@ data class ColorConfig(
 )
 
 /**
- * 通信参数
+ * 通信参数（EyeBot协议主控链路：TCP/UDP 8899/8900）
  */
 data class CommunicationConfig(
     val defaultHost: String = "192.168.1.100",
@@ -162,6 +167,21 @@ data class CommunicationConfig(
     val linkRecoveryCheckCount: Int = 3,
     val allLinkLostAlertMs: Long = 5000L,
     val connectTimeoutMs: Long = 3000L
+)
+
+/**
+ * 头部控制（robothead协议，TCP 8765）通信参数
+ * 心跳与断连判定均支持配置热更新，禁止在业务代码中硬编码
+ */
+data class HeadControlConfig(
+    // 心跳间隔(ms)：连接建立后每300ms向板端发送一次心跳
+    // 心跳用于保活，并作为板端失效保护的触发信号（板端500ms无消息将电机缓动回中）
+    val heartbeatIntervalMs: Long = 300L,
+    // 断连判定(ms)：连续该时长未收到板端任何回包，判定断连并触发自动重连
+    val disconnectTimeoutMs: Long = 2000L,
+    // 板端失效保护开关：旧板端固件（收到心跳但不回包）无法提供存活证据，
+    // 若开启会在静默2秒后误判断连并反复重连，可经配置热更新关闭
+    val boardFailSafeEnabled: Boolean = true
 )
 
 /**

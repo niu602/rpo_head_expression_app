@@ -6,6 +6,7 @@
 package com.roboparty.rpoexpression.communication
 
 import android.util.Log
+import com.roboparty.rpoexpression.config.ConfigManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -28,10 +29,12 @@ import java.nio.ByteOrder
  * 功能：
  * 1. TCP长连接管理（连接/断开/自动重连）
  * 2. 4字节长度头 + Protobuf二进制 封包解包，解决粘包问题
- * 3. 统一使用 PhoneMessage 封装下发消息（oneof: face/command）
+ * 3. 统一使用 PhoneMessage 封装下发消息（oneof: face/command/body/heartbeat）
  * 4. 业务指令构建与发送（疑惑摇头、开心点头、停止动作、人脸追踪）
- * 5. 后台数据监听线程，接收设备传感器事件
- * 6. 所有网络操作在IO线程执行，不阻塞主线程
+ * 5. 心跳保活：连接建立后每300ms发送心跳，并作为板端失效保护触发信号
+ * 6. 后台数据监听线程，接收设备传感器事件
+ * 7. 看门狗：连续2s无任何板端回包判定断连，强制重连（接收循环阻塞时唯一发现手段）
+ * 8. 所有网络操作在IO线程执行，不阻塞主线程
  *
  * 协议规范（按 robothead.proto）：
  * - 手机→板端：PhoneMessage（oneof: FaceOffset / HeadControlCmd）
@@ -98,6 +101,14 @@ class HeadControlManager private constructor() {
 
     @Volatile
     private var isManualStop = false // 是否手动停止，用于区分异常断开
+
+    // ========== 心跳与失效保护看门狗 ==========
+    // 最近一次收到板端任何回包的时间戳(ms)，接收循环更新，心跳协程读取
+    @Volatile private var lastReceiveTimeMs: Long = 0L
+    // 心跳发送协程（同时承担看门狗检查）
+    private var heartbeatJob: Job? = null
+    // 心跳序号，自增
+    private var heartbeatSeq: Int = 0
 
     // ========== 人脸追踪发送 ==========
     // 最新的人脸偏移目标值（生产者-消费者模式：视觉线程写，发送线程读）
@@ -169,6 +180,7 @@ class HeadControlManager private constructor() {
         connectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        stopHeartbeatLoop()
         stopFaceSendLoop()
         try {
             outputStream?.close()
@@ -210,12 +222,16 @@ class HeadControlManager private constructor() {
                 outputStream = DataOutputStream(socket!!.getOutputStream())
                 inputStream = DataInputStream(socket!!.getInputStream())
                 _connectionState.value = HeadConnectionState.CONNECTED
+                // 连接建立即刷新回包时间戳，避免看门狗在首个回包到来前误判
+                lastReceiveTimeMs = System.currentTimeMillis()
                 Log.i(TAG, "Connected successfully to $targetHost:$targetPort")
 
                 // 启动后台接收线程
                 startReceiveLoop()
                 // 启动人脸偏移固定频率发送循环
                 startFaceSendLoop()
+                // 启动心跳发送与板端失效保护看门狗
+                startHeartbeatLoop()
             } catch (e: Exception) {
                 Log.e(TAG, "Connect failed: ${e.message}", e)
                 _connectionState.value = HeadConnectionState.ERROR
@@ -241,6 +257,7 @@ class HeadControlManager private constructor() {
         connectJob = null
         reconnectJob?.cancel()
         reconnectJob = null
+        stopHeartbeatLoop()
         stopFaceSendLoop()
 
         try {
@@ -301,9 +318,7 @@ class HeadControlManager private constructor() {
             // 日志：区分人脸数据和指令
             when {
                 message.face != null -> {
-                    Log.v(TAG, "Sent face offset: ox=%.3f, oy=%.3f, conf=%.2f, size=%dB".format(
-                        message.face.ox, message.face.oy, message.face.confidence, protoBytes.size
-                    ))
+                    // 50Hz 高频发送日志已移除，避免 logcat 刷屏
                 }
                 message.command != null -> {
                     Log.d(TAG, "Sent command: emotion=${message.command.emotion}, size=${protoBytes.size}B")
@@ -349,6 +364,75 @@ class HeadControlManager private constructor() {
         faceSendJob?.cancel()
         faceSendJob = null
         latestFaceOffset = null
+    }
+
+    // ========== 心跳与失效保护看门狗 ==========
+
+    /**
+     * 启动心跳发送与看门狗循环
+     *
+     * 职责：
+     * 1. 每 heartbeatIntervalMs（默认300ms）向板端发送心跳（PhoneMessage oneof heartbeat=4），
+     *    保持连接保活，同时作为板端失效保护（500ms无消息电机缓动回中）的触发信号
+     * 2. 看门狗：连续 disconnectTimeoutMs（默认2s）未收到板端任何回包，判定静默断连，
+     *    关闭当前连接并触发自动重连（接收循环SO_TIMEOUT=0无限阻塞时的唯一发现手段）
+     *
+     * 实现要点：
+     * - 心跳共用 sendPhoneMessageInternal 发送通道，oneof 独立，不承载业务数据，
+     *   不打断 face(50Hz)/command 的发送节奏
+     * - 每次tick直接读取 ConfigManager 最新配置，支持配置热更新，无需重启协程
+     * - 发送失败时由 sendPhoneMessageInternal 内部统一处理（标记ERROR+重连），本循环不重复处理
+     */
+    private fun startHeartbeatLoop() {
+        stopHeartbeatLoop()
+        heartbeatJob = scope.launch {
+            Log.d(TAG, "Heartbeat loop started")
+            while (isActive && _connectionState.value == HeadConnectionState.CONNECTED) {
+                try {
+                    // 1. 读取最新配置（支持热更新）
+                    val hcConfig = ConfigManager.getInstance().config.value.headControl
+
+                    // 2. 看门狗检查：连续无回包判定静默断连
+                    if (hcConfig.boardFailSafeEnabled &&
+                        System.currentTimeMillis() - lastReceiveTimeMs > hcConfig.disconnectTimeoutMs
+                    ) {
+                        Log.w(
+                            TAG,
+                            "Heartbeat watchdog: no board response for ${hcConfig.disconnectTimeoutMs}ms, forcing reconnect"
+                        )
+                        _connectionState.value = HeadConnectionState.ERROR
+                        if (!isManualStop) {
+                            // 关闭底层连接让接收循环退出，再走统一重连流程
+                            disconnectInternal()
+                            scheduleReconnect()
+                        }
+                        return@launch
+                    }
+
+                    // 3. 发送心跳，序号自增便于板端统计丢包
+                    heartbeatSeq++
+                    sendPhoneMessageInternal(
+                        PhoneMessage.heartbeat(HeartbeatCmd(seq = heartbeatSeq))
+                    )
+                } catch (e: Exception) {
+                    if (isActive && !isManualStop) {
+                        Log.e(TAG, "Heartbeat loop error: ${e.message}", e)
+                    }
+                    break
+                }
+                // 按最新配置的心跳间隔继续
+                delay(ConfigManager.getInstance().config.value.headControl.heartbeatIntervalMs)
+            }
+            Log.d(TAG, "Heartbeat loop stopped")
+        }
+    }
+
+    /**
+     * 停止心跳与看门狗循环
+     */
+    private fun stopHeartbeatLoop() {
+        heartbeatJob?.cancel()
+        heartbeatJob = null
     }
 
     /**
@@ -475,6 +559,93 @@ class HeadControlManager private constructor() {
         return sendCommand(cmd)
     }
 
+    /**
+     * 发送情绪指令（统一入口）
+     *
+     * 板端根据 EmotionType 自动查动作库执行对应头部动作：
+     * - EMOTION_HAPPY(1)     → 点头
+     * - EMOTION_CONFUSION(2) → 摇头
+     * - EMOTION_SAD(3)       → 低头
+     * - EMOTION_ANGRY(4)     → 快摇
+     * - EMOTION_SURPRISED(5) → 抬头
+     * - EMOTION_SHY(6)       → 低头偏头
+     * - EMOTION_NONE(0)      → 停止/回中
+     *
+     * 与 ExpressionEmotionMapper 配合使用：表情变化 → mapper.toEmotion() → sendEmotion()
+     *
+     * @param emotion 情绪类型（与 robothead.proto 中 EmotionType 枚举值一致）
+     * @return 是否已提交发送
+     */
+    fun sendEmotion(emotion: EmotionType): Boolean {
+        val cmd = HeadControlCmd.newBuilder()
+            .setEmotion(emotion)
+            .build()
+        return sendCommand(cmd)
+    }
+
+    // ========== 身体动作指令 ==========
+    // 设计说明：板端 beyondmimic 动作库按 motion 索引查表执行对应动作，
+    // 到期自动回行走。APP只需发送动作类型，动作细节由嵌入式封装。
+
+    /**
+     * 发送身体动作指令（异步，内部自动切到IO线程）
+     * 封装为 PhoneMessage(body=cmd) 发送
+     *
+     * @param cmd 身体动作指令
+     * @return 是否已提交发送（不代表最终发送成功）
+     */
+    fun sendBodyCommand(cmd: BodyMotionCmd): Boolean {
+        if (_connectionState.value != HeadConnectionState.CONNECTED) {
+            Log.w(TAG, "Not connected, cannot send body command")
+            return false
+        }
+
+        scope.launch {
+            sendPhoneMessageInternal(PhoneMessage.body(cmd))
+        }
+        return true
+    }
+
+    /**
+     * 发送【挥手】动作 → 板端执行挥手，17.5s 后自动回行走
+     */
+    fun sendWave(): Boolean {
+        val cmd = BodyMotionCmd.newBuilder()
+            .setMotion(BodyMotionType.BODY_WAVE)
+            .build()
+        return sendBodyCommand(cmd)
+    }
+
+    /**
+     * 发送【跳舞】动作 → 板端执行跳舞，21s 后自动回行走
+     */
+    fun sendDance(): Boolean {
+        val cmd = BodyMotionCmd.newBuilder()
+            .setMotion(BodyMotionType.BODY_DANCE)
+            .build()
+        return sendBodyCommand(cmd)
+    }
+
+    /**
+     * 发送【出拳】动作 → 板端执行出拳，13s 后自动回行走
+     */
+    fun sendPunch(): Boolean {
+        val cmd = BodyMotionCmd.newBuilder()
+            .setMotion(BodyMotionType.BODY_PUNCH)
+            .build()
+        return sendBodyCommand(cmd)
+    }
+
+    /**
+     * 发送【走路】动作 → 板端立即回到行走状态
+     */
+    fun sendWalk(): Boolean {
+        val cmd = BodyMotionCmd.newBuilder()
+            .setMotion(BodyMotionType.BODY_WALK)
+            .build()
+        return sendBodyCommand(cmd)
+    }
+
     // ========== 兼容旧方法名（避免大面积修改调用方） ==========
 
     /** @deprecated 用 sendHappy() 替代，新协议自动映射点头 */
@@ -531,6 +702,8 @@ class HeadControlManager private constructor() {
 
                     // 第3步：解析protobuf消息（设备反馈事件）
                     val event = DeviceFeedbackEvent.parseFrom(dataBuffer)
+                    // 刷新回包时间戳：任何板端回包都视为存活证据，供心跳看门狗判断
+                    lastReceiveTimeMs = System.currentTimeMillis()
                     Log.d(TAG, "Received device feedback: eventCode=${event.eventCode}, value=${event.sensorValue}, online=${event.deviceOnline}")
 
                     // 回调到上层（切到主线程由调用方决定）
