@@ -122,7 +122,20 @@ data class AnimationConfig(
     val debounceIntervalMs: Long = 100L,
     val blinkDurationMs: Long = 150L,
     val autoBlinkMinIntervalMs: Long = 2000L,
-    val autoBlinkMaxIntervalMs: Long = 4000L,
+    val autoBlinkMaxIntervalMs: Long = 6000L,
+    // 双连眨：主眨后以该概率追加一次快速连眨，模拟自然眨眼中的连眨行为
+    val doubleBlinkProbability: Float = 0.15f,
+    // 双连眨两次眨眼的间隔(ms)
+    val doubleBlinkGapMs: Long = 120L,
+    // ========== 微扫视（活感） ==========
+    // 是否启用微扫视：每 350-1750ms 随机生成小幅瞳孔偏移，睡眠/待机时自动禁用
+    val microSaccadeEnabled: Boolean = true,
+    // 微扫视生成间隔范围(ms)
+    val microSaccadeIntervalMinMs: Long = 350L,
+    val microSaccadeIntervalMaxMs: Long = 1750L,
+    // 微扫视幅度（归一化坐标）：X ±0.07 / Y ±0.05
+    val microSaccadeAmplitudeX: Float = 0.07f,
+    val microSaccadeAmplitudeY: Float = 0.05f,
     // 各表情默认时长
     val responseDurationMs: Long = 1500L,
     val happyDurationMs: Long = 1800L,

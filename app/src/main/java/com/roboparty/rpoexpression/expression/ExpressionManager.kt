@@ -45,8 +45,6 @@ class ExpressionManager private constructor() {
         private const val TAG = "ExpressionManager"
         private const val TRANSITION_DURATION = 600L
         private const val DEBOUNCE_INTERVAL = 100L
-        private const val BLINK_INTERVAL_MIN = 2000L
-        private const val BLINK_INTERVAL_MAX = 5000L
 
         @Volatile
         private var instance: ExpressionManager? = null
@@ -158,6 +156,14 @@ class ExpressionManager private constructor() {
     // 瞳孔目标值（原始输入，低通滤波源）
     private var pupilTargetX = 0f
     private var pupilTargetY = 0f
+
+    // ========== 微扫视（活感） ==========
+    // 当前扫视偏移（保持到下一次更新），叠加在瞳孔目标上经指数插值平滑
+    // 睡眠/待机时禁用（置零）
+    @Volatile private var saccadeOffsetX = 0f
+    @Volatile private var saccadeOffsetY = 0f
+    // 下次扫视生成时间(ms)
+    @Volatile private var nextSaccadeTimeMs = 0L
 
     // ========== 帧计时 ==========
     // 状态更新循环上一帧时间(ms)，用于计算真实帧间隔dt（帧率无关插值）
@@ -508,13 +514,16 @@ class ExpressionManager private constructor() {
     }
 
     /**
-     * 每帧调用一次的帧率无关指数插值，将 pupilOffset 平滑逼近 pupilTarget
+     * 每帧调用一次的帧率无关指数插值，将 pupilOffset 平滑逼近（瞳孔目标 + 微扫视偏移）
      * 由状态更新循环统一调用，确保每帧只滤波一次
      *
      * 平滑公式：alpha = 1 - exp(-dt * k)
      * - dt：真实帧间隔(秒)，clamp 到 [0, maxDtMs/1000]，帧率无关
      * - k：插值速度系数（默认14，参考 orbot robot_face.dart:216）
      * dt=0 时 alpha=0，瞳孔保持不动，避免同帧重复插值
+     *
+     * 微扫视：saccadeOffset 叠加在瞳孔目标上一起插值，避免单独一层平滑造成双重拖尾；
+     * 睡眠/待机（IDLE/SLEEPY）时扫视偏移自动置零，不叠加。
      */
     internal fun updatePupilSmoothing(dtMs: Long) {
         val config = ConfigManager.getInstance().config.value.pupilSmoothing
@@ -522,8 +531,16 @@ class ExpressionManager private constructor() {
         val dt = (dtMs.toFloat() / 1000f).coerceIn(0f, config.pupilSmoothingMaxDtMs / 1000f)
         val alpha = 1f - exp(-dt * config.pupilSmoothingK)
 
-        pupilOffsetX += (pupilTargetX - pupilOffsetX) * alpha
-        pupilOffsetY += (pupilTargetY - pupilOffsetY) * alpha
+        // 微扫视：睡眠/待机时禁用，不叠加扫视偏移
+        val animConfig = ConfigManager.getInstance().config.value.animation
+        val currentType = _expressionState.value.type
+        val saccadeEnabled = animConfig.microSaccadeEnabled &&
+            currentType != ExpressionType.IDLE && currentType != ExpressionType.SLEEPY
+        val targetX = pupilTargetX + (if (saccadeEnabled) saccadeOffsetX else 0f)
+        val targetY = pupilTargetY + (if (saccadeEnabled) saccadeOffsetY else 0f)
+
+        pupilOffsetX += (targetX - pupilOffsetX) * alpha
+        pupilOffsetY += (targetY - pupilOffsetY) * alpha
     }
     fun setPupilScale(scale: Float) {
         distancePupilScale = scale.coerceIn(0.5f, 1.2f)
@@ -660,7 +677,8 @@ class ExpressionManager private constructor() {
             blinkProgress = 0f
             isBlinking = false
             if (blinkType == BlinkType.DOUBLE) {
-                delay(100L)
+                // 双连眨间隔 120ms（配置热更新）
+                delay(ConfigManager.getInstance().config.value.animation.doubleBlinkGapMs)
                 performBlinkInternal(BlinkType.FAST)
             }
         }
@@ -670,9 +688,18 @@ class ExpressionManager private constructor() {
         if (isPoweredOff) return
         blinkJob?.cancel()
         blinkJob = scope.launch {
+            val animConfig = ConfigManager.getInstance().config.value.animation
             while (isActive && !isPoweredOff) {
-                delay(Random.nextLong(BLINK_INTERVAL_MIN, BLINK_INTERVAL_MAX))
-                if (!isPoweredOff && !isGenderSwitching) performBlinkInternal()
+                // 主眨间隔 2-6s 随机（配置热更新）
+                delay(Random.nextLong(animConfig.autoBlinkMinIntervalMs, animConfig.autoBlinkMaxIntervalMs))
+                if (!isPoweredOff && !isGenderSwitching) {
+                    // 15% 概率双连眨：主眨后间隔 120ms 追加一次快速眨，更自然
+                    if (Random.nextFloat() < animConfig.doubleBlinkProbability) {
+                        performBlinkInternal(BlinkType.DOUBLE)
+                    } else {
+                        performBlinkInternal()
+                    }
+                }
             }
         }
     }
@@ -841,6 +868,9 @@ class ExpressionManager private constructor() {
                 val dtMs = now - lastFrameTimeMs
                 lastFrameTimeMs = now
 
+                // 微扫视：每 350-1750ms 随机生成小幅偏移（睡眠/待机时禁用）
+                updateSaccade(now)
+
                 // 递增帧计数器，触发expressionState变化，驱动Compose重绘
                 // 每帧更新表情过渡进度（200ms平滑过渡）
                 _expressionState.value = _expressionState.value.updateProgress(200L)
@@ -852,6 +882,49 @@ class ExpressionManager private constructor() {
         }
         // 启动微动画层（呼吸缩放、说话晃动）
         MicroAnimationLayer.getInstance().start()
+    }
+
+    /**
+     * 微扫视更新：到达下次扫视时间时生成新的小幅随机偏移
+     * 偏移保持到下一次更新，由 [updatePupilSmoothing] 叠加在瞳孔目标上平滑
+     *
+     * 睡眠/待机（IDLE/SLEEPY）时禁用：扫视偏移置零，避免睡眠中眼球乱动
+     * 参数全部来自 ExpressionConfig.animation，支持热更新
+     */
+    private fun updateSaccade(now: Long) {
+        val animConfig = ConfigManager.getInstance().config.value.animation
+        if (!animConfig.microSaccadeEnabled) {
+            if (saccadeOffsetX != 0f || saccadeOffsetY != 0f) {
+                saccadeOffsetX = 0f
+                saccadeOffsetY = 0f
+            }
+            return
+        }
+        // 首次进入：初始化下次扫视时间
+        if (nextSaccadeTimeMs == 0L) {
+            nextSaccadeTimeMs = now + Random.nextLong(
+                animConfig.microSaccadeIntervalMinMs,
+                animConfig.microSaccadeIntervalMaxMs
+            )
+            return
+        }
+        if (now < nextSaccadeTimeMs) return
+
+        // 睡眠/待机时禁用：不生成扫视，偏移归零
+        val currentType = _expressionState.value.type
+        if (currentType == ExpressionType.IDLE || currentType == ExpressionType.SLEEPY) {
+            saccadeOffsetX = 0f
+            saccadeOffsetY = 0f
+        } else {
+            // 随机小幅偏移：X ±amplitudeX / Y ±amplitudeY
+            saccadeOffsetX = (Random.nextFloat() * 2f - 1f) * animConfig.microSaccadeAmplitudeX
+            saccadeOffsetY = (Random.nextFloat() * 2f - 1f) * animConfig.microSaccadeAmplitudeY
+        }
+        // 安排下一次扫视
+        nextSaccadeTimeMs = now + Random.nextLong(
+            animConfig.microSaccadeIntervalMinMs,
+            animConfig.microSaccadeIntervalMaxMs
+        )
     }
     private fun startIdleMicroMotion() {
         // 待机微动作：随机小幅度眼球移动，恢复自动眨眼
