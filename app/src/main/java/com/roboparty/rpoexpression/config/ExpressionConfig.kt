@@ -20,6 +20,8 @@ data class ExpressionConfig(
     val sleep: SleepConfig = SleepConfig(),
     // ========== 表情动画参数 ==========
     val animation: AnimationConfig = AnimationConfig(),
+    // ========== 瞳孔平滑参数（帧率无关指数插值） ==========
+    val pupilSmoothing: PupilSmoothingConfig = PupilSmoothingConfig(),
     // ========== 颜色配置 ==========
     val colors: ColorConfig = ColorConfig(),
     // ========== 通信参数 ==========
@@ -58,6 +60,9 @@ data class FaceDetectionConfig(
     // 滤波
     val expressionFilterCount: Int = 5,
     val faceSmoothFactor: Float = 0.2f,
+    // ML Kit 人脸检测时间节流(ms)：跟踪模式下检测频率上限，100ms=10Hz
+    // 降低检测频率可显著降低发热，瞳孔/电机链路频率不受影响
+    val faceDetectThrottleMs: Long = 100L,
     // ========== 摄像头位置校正 ==========
     // 坐标系约定：X 正值=机器人视角向右（用户的左边），Y 正值=向下
     // correction 正值 = 最终目标向对应正方向移动
@@ -182,6 +187,22 @@ data class HeadControlConfig(
     // 板端失效保护开关：旧板端固件（收到心跳但不回包）无法提供存活证据，
     // 若开启会在静默2秒后误判断连并反复重连，可经配置热更新关闭
     val boardFailSafeEnabled: Boolean = true
+)
+
+/**
+ * 瞳孔平滑配置（帧率无关指数插值）
+ *
+ * 瞳孔目标 → 瞳孔位置的平滑采用 alpha = 1 - exp(-dt * k) 的指数插值，
+ * 替代原先固定系数 0.3 的低通，保证不同帧率下平滑手感一致（帧率无关）。
+ * dt 取真实帧间隔并 clamp 到 [0, maxDtMs]，防止掉帧时插值跳变。
+ *
+ * 参考 orbot 机器人头部表情实现（robot_face.dart:216，k=14）。
+ */
+data class PupilSmoothingConfig(
+    // 插值速度系数 k：越大瞳孔跟随越快。k=14 时时间常数约 71ms，300ms 内完成 97%
+    val pupilSmoothingK: Float = 14f,
+    // 帧间隔 dt 上限(ms)，clamp 到 [0, maxDtMs]，防掉帧/卡顿导致的插值跳变
+    val pupilSmoothingMaxDtMs: Long = 100L
 )
 
 /**

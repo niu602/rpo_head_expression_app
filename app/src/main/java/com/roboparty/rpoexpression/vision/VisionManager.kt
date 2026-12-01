@@ -172,6 +172,10 @@ class VisionManager private constructor(private val context: Context) {
 
     private var frameSkipCounter = 0
 
+    // ML Kit 检测时间节流：上次发起人脸检测的时间(ms)
+    // 节流阈值来自 ExpressionConfig.faceDetection.faceDetectThrottleMs（默认100ms/10Hz）
+    @Volatile private var lastFaceDetectTimeMs = 0L
+
     // ========== 平滑滤波 ==========
     private val offsetXBuffer = ArrayDeque<Float>(SMOOTH_FILTER_COUNT)
     private val offsetYBuffer = ArrayDeque<Float>(SMOOTH_FILTER_COUNT)
@@ -447,6 +451,16 @@ class VisionManager private constructor(private val context: Context) {
             return
         }
         frameSkipCounter = 0
+
+        // ML Kit 检测时间节流（默认100ms/10Hz）：降低检测频率显著降低发热，
+        // 瞳孔/电机链路频率不受影响（电机30Hz / face 50Hz 由各自发送循环独立控制）
+        val detectNow = System.currentTimeMillis()
+        val detectThrottleMs = ConfigManager.getInstance().config.value.faceDetection.faceDetectThrottleMs
+        if (detectNow - lastFaceDetectTimeMs < detectThrottleMs) {
+            imageProxy.close()
+            return
+        }
+        lastFaceDetectTimeMs = detectNow
 
         val rotation = imageProxy.imageInfo.rotationDegrees
         val inputImage = InputImage.fromMediaImage(mediaImage, rotation)
@@ -1409,12 +1423,21 @@ class VisionManager private constructor(private val context: Context) {
     }
 
     /**
-     * 缓慢回中协程：从 lastStableMotorX/Y 指数平滑到 (0,0)，耗时约 300ms
+     * 缓慢回中协程：电机从 lastStableMotorX/Y 指数平滑到 (0,0)，耗时约 300ms
      * 可被新检测到的人脸取消（cancel returnToCenterJob）
+     *
+     * 瞳孔回中：目标直接归零，回中动画由瞳孔帧率无关指数插值（k=14）自然完成，
+     * 避免回中协程自身平滑 + 瞳孔插值的双重平滑拖尾。
+     * 电机回中保持原有平滑序列，行为与改动前完全一致。
      */
     private fun startReturnToCenter() {
         returnToCenterJob?.cancel()
         returnToCenterJob = scope.launch {
+            // 瞳孔目标一次归零：插值负责回中动画，无需逐帧传中间值
+            mainHandler.post {
+                ExpressionManager.getInstance().setPupilOffset(0f, 0f)
+            }
+            // 电机回中：保持原有指数平滑序列
             var curX = lastStableMotorX
             var curY = lastStableMotorY
             val stepMs = 16L
@@ -1423,16 +1446,10 @@ class VisionManager private constructor(private val context: Context) {
             repeat(totalSteps) {
                 curX += (0f - curX) * factor
                 curY += (0f - curY) * factor
-                mainHandler.post {
-                    ExpressionManager.getInstance().setPupilOffset(curX, curY)
-                }
                 setMotorTarget(curX, curY, 0.3f)
                 delay(stepMs)
             }
             // 最终归零
-            mainHandler.post {
-                ExpressionManager.getInstance().setPupilOffset(0f, 0f)
-            }
             setMotorTarget(0f, 0f, 0f)
             multiSmoothedX = 0f
             multiSmoothedY = 0f

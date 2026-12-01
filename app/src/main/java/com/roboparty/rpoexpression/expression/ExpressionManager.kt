@@ -9,9 +9,11 @@ import androidx.compose.ui.graphics.Color
 import com.roboparty.rpoexpression.RpoExpressionApp
 import com.roboparty.rpoexpression.animation.MicroAnimationLayer
 import com.roboparty.rpoexpression.audio.TtsManager
+import com.roboparty.rpoexpression.config.ConfigManager
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.asStateFlow
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.exp
 import kotlin.random.Random
 import com.roboparty.rpoexpression.llm.LlmManager
 import com.roboparty.rpoexpression.util.PersonaRegistry
@@ -156,6 +158,10 @@ class ExpressionManager private constructor() {
     // 瞳孔目标值（原始输入，低通滤波源）
     private var pupilTargetX = 0f
     private var pupilTargetY = 0f
+
+    // ========== 帧计时 ==========
+    // 状态更新循环上一帧时间(ms)，用于计算真实帧间隔dt（帧率无关插值）
+    @Volatile private var lastFrameTimeMs = 0L
     
     internal var touchPupilOffsetX = 0f
     internal var touchPupilOffsetY = 0f
@@ -495,19 +501,29 @@ class ExpressionManager private constructor() {
         longPressOverlay = EyeParameters()
     }
     fun setPupilOffset(x: Float, y: Float) {
-        // 仅设置目标值，实际低通滤波在 updatePupilSmoothing() 中每帧执行一次
-        // 避免同一帧多次调用导致滤波系数叠加（VisionManager + MainActivity 回调重复调用）
+        // 仅设置目标值，实际帧率无关指数插值在 updatePupilSmoothing() 中每帧执行一次
+        // 避免同一帧多次调用导致插值系数叠加（VisionManager + MainActivity 回调重复调用）
         pupilTargetX = x.coerceIn(-1f, 1f)
         pupilTargetY = y.coerceIn(-1f, 1f)
     }
 
     /**
-     * 每帧调用一次的低通滤波，将 pupilOffset 平滑逼近 pupilTarget
+     * 每帧调用一次的帧率无关指数插值，将 pupilOffset 平滑逼近 pupilTarget
      * 由状态更新循环统一调用，确保每帧只滤波一次
+     *
+     * 平滑公式：alpha = 1 - exp(-dt * k)
+     * - dt：真实帧间隔(秒)，clamp 到 [0, maxDtMs/1000]，帧率无关
+     * - k：插值速度系数（默认14，参考 orbot robot_face.dart:216）
+     * dt=0 时 alpha=0，瞳孔保持不动，避免同帧重复插值
      */
-    internal fun updatePupilSmoothing() {
-        pupilOffsetX += (pupilTargetX - pupilOffsetX) * 0.3f
-        pupilOffsetY += (pupilTargetY - pupilOffsetY) * 0.3f
+    internal fun updatePupilSmoothing(dtMs: Long) {
+        val config = ConfigManager.getInstance().config.value.pupilSmoothing
+        // dt 转秒并 clamp 到 [0, maxDtMs]，防掉帧/卡顿导致插值跳变
+        val dt = (dtMs.toFloat() / 1000f).coerceIn(0f, config.pupilSmoothingMaxDtMs / 1000f)
+        val alpha = 1f - exp(-dt * config.pupilSmoothingK)
+
+        pupilOffsetX += (pupilTargetX - pupilOffsetX) * alpha
+        pupilOffsetY += (pupilTargetY - pupilOffsetY) * alpha
     }
     fun setPupilScale(scale: Float) {
         distancePupilScale = scale.coerceIn(0.5f, 1.2f)
@@ -817,15 +833,21 @@ class ExpressionManager private constructor() {
         // 启动60fps动画帧循环，驱动Canvas持续重绘
         // 所有动态效果（眨眼、瞳孔跟随、微动画、特效）都依赖此循环触发重组
         managerJob = scope.launch {
+            lastFrameTimeMs = System.currentTimeMillis()
             while (isActive && isRunning.get()) {
                 delay(16L) // ~60fps
+                val now = System.currentTimeMillis()
+                // 真实帧间隔(ms)：帧率波动时插值仍保持一致手感（帧率无关）
+                val dtMs = now - lastFrameTimeMs
+                lastFrameTimeMs = now
+
                 // 递增帧计数器，触发expressionState变化，驱动Compose重绘
                 // 每帧更新表情过渡进度（200ms平滑过渡）
                 _expressionState.value = _expressionState.value.updateProgress(200L)
                 val currentFrame = _expressionState.value.animFrame + 1
                 _expressionState.value = _expressionState.value.copy(animFrame = currentFrame)
-                // 每帧执行一次瞳孔低通滤波（统一入口，避免同一帧多次滤波）
-                updatePupilSmoothing()
+                // 每帧执行一次瞳孔帧率无关指数插值（统一入口，避免同一帧多次滤波）
+                updatePupilSmoothing(dtMs)
             }
         }
         // 启动微动画层（呼吸缩放、说话晃动）

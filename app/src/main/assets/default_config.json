@@ -17,7 +17,8 @@
     "distancePupilMinScale": 0.85,
     "distancePupilMaxScale": 1.15,
     "expressionFilterCount": 5,
-    "faceSmoothFactor": 0.2
+    "faceSmoothFactor": 0.2,
+    "faceDetectThrottleMs": 100
   },
   "sleep": {
     "yawningDurationMs": 2500,
@@ -77,6 +78,10 @@
     "heartbeatIntervalMs": 300,
     "disconnectTimeoutMs": 2000,
     "boardFailSafeEnabled": true
+  },
+  "pupilSmoothing": {
+    "pupilSmoothingK": 14,
+    "pupilSmoothingMaxDtMs": 100
   },
   "render": {
     "eyeWidthRatio": 0.28,
